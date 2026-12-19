@@ -26,7 +26,8 @@ VALIDATION = re.compile(
     r"|\bif\b.*(\bnot\b|!|\bnull\b|\bNone\b|\bnil\b|\bundefined\b)"
 )
 
-# Preset values per maturity (templates/presets/*.md), used only when the repo has no profile.
+# Preset values per maturity (templates/presets/*.md): used when the repo has no profile, and
+# for any gate a profile leaves undeclared.
 DEFAULT_GATES = {
     "poc": {},
     "standard": {"hotfix max diff": "50 lines, 3 files", "max file length": "400"},
@@ -58,7 +59,8 @@ def info(msg):
 
 def git(*args):
     # Binary files in a diff are not UTF-8; replace undecodable bytes instead of crashing.
-    res = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
+    # core.quotePath=false keeps non-ASCII paths raw instead of "\303\261"-quoted.
+    res = subprocess.run(["git", "-c", "core.quotePath=false", *args], capture_output=True, text=True, errors="replace")
     if res.returncode != 0:
         sys.exit(f"Error: git {' '.join(args)}: {res.stderr.strip()}")
     return res.stdout
@@ -96,6 +98,9 @@ def load_profile(path):
         m = re.match(r"\s*-\s*\*\*(.+?):\*\*\s*`([^`]*)`", line)
         if m and m.group(2).strip() and not m.group(2).startswith("<"):
             profile["gates"][m.group(1).strip().lower()] = m.group(2).strip()
+    # A gate the profile does not declare keeps the preset value for its maturity: never no verdict.
+    for key, value in DEFAULT_GATES.get(profile["maturity"], DEFAULT_GATES["standard"]).items():
+        profile["gates"].setdefault(key, value)
     return profile
 
 
@@ -195,7 +200,7 @@ def profile_note(profile):
         return None
     gates = profile["gates"]
     return (
-        "No Project Architecture Profile in AGENTS.md: using standard preset gates "
+        "No Project Architecture Profile in AGENTS.md or CLAUDE.md: using standard preset gates "
         f"(max file length {gates['max file length']}, hotfix max diff {gates['hotfix max diff']}). "
         "Add a profile with `install.sh init <repo> <preset>`."
     )
@@ -449,22 +454,25 @@ def cmd_audit(args, profile):
 # ---------- diff ----------
 
 def parse_diff(ref):
-    """Return {file: {"added": set(new line numbers), "removed": [(old line, text)], "status": X}}."""
+    """Return {file: {"added": set(new line numbers), "removed": [(old line, text)], "status": X,
+    "old": previous path for renames and copies, else None}}."""
     changes = {}
     for line in git("diff", "--name-status", "-M", ref).splitlines():
         parts = line.split("\t")
-        changes[parts[-1]] = {"added": set(), "removed": [], "status": parts[0][0]}
+        old = parts[1] if parts[0][0] in "RC" and len(parts) == 3 else None
+        changes[parts[-1]] = {"added": set(), "removed": [], "status": parts[0][0], "old": old}
     for f in git("ls-files", "--others", "--exclude-standard").splitlines():
         n = line_count(f) or 0
-        changes[f] = {"added": set(range(1, n + 1)), "removed": [], "status": "A"}
+        changes[f] = {"added": set(range(1, n + 1)), "removed": [], "status": "A", "old": None}
 
     current, old_ln, new_ln, header = None, 0, 0, False
     for line in git("diff", "-U0", "-M", "--no-color", "--no-prefix", ref).splitlines():
         if line.startswith("diff --git "):
             header = True
         elif header and line.startswith(("--- ", "+++ ")):
-            if line[4:] != "/dev/null":
-                current = line[4:]
+            name = line[4:].rstrip("\t")  # git ends the header with a tab when the path has spaces
+            if name != "/dev/null":
+                current = name
         elif line.startswith("@@"):
             header = False
             m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
@@ -507,15 +515,21 @@ def cmd_diff(args, profile):
             info(f"Hotfix size {size} within gate {gates['hotfix max diff']}")
 
     if mode in ("feature", "hotfix"):
-        for f in sorted(f for f in changes if under(f, profile["quarantine"])):
-            fail(f"Quarantined path touched in {mode}: {f}")
+        for f, c in sorted(changes.items()):
+            for p in (f, c["old"]):
+                if p and under(p, profile["quarantine"]):
+                    fail(f"Quarantined path touched in {mode}: {p}" + (f" (moved to {f})" if p != f else ""))
 
     if mode == "refactor":
         if not args.scope:
             warn("No --scope given: locked scope not checked.")
         new_tests = {f for f, c in changes.items() if TEST_FILE.search(f) and c["status"] == "A"}
-        for f in sorted(f for f in changes if args.scope and not under(f, args.scope) and f not in new_tests):
-            fail(f"Outside locked scope: {f}")
+        for f, c in sorted(changes.items()):
+            if not args.scope or f in new_tests:
+                continue
+            for p in (f, c["old"]):
+                if p and not under(p, args.scope):
+                    fail(f"Outside locked scope: {p}" + (f" (moved to {f})" if p != f else ""))
         for f, c in sorted(changes.items()):
             if TEST_FILE.search(f) and c["status"] != "A" and c["removed"]:
                 warn(f"Existing test changed ({len(c['removed'])} line(s) removed): {f} — possible behavior change")
@@ -558,7 +572,7 @@ def cmd_diff(args, profile):
 
 def main():
     parser = argparse.ArgumentParser(prog="eng-metrics", description=__doc__)
-    parser.add_argument("--profile", default="AGENTS.md", help="Layer 2 profile, relative to the repo root (default: AGENTS.md)")
+    parser.add_argument("--profile", help="Layer 2 profile, relative to the repo root (default: AGENTS.md, then CLAUDE.md)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     audit = sub.add_parser("audit", help="Read-only repo metrics: hotspots, file length, coupling, layer leaks")
     audit.add_argument("--window", help="Churn window, e.g. '6 months' (default: profile gate or 6 months)")
@@ -572,7 +586,11 @@ def main():
     if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
         sys.exit("Error: run eng-metrics inside a git repository.")
     root = git("rev-parse", "--show-toplevel").strip()
-    profile = load_profile(Path(args.profile) if Path(args.profile).is_absolute() else Path(root) / args.profile)
+    names = [args.profile] if args.profile else ["AGENTS.md", "CLAUDE.md"]
+    for name in names:
+        profile = load_profile(Path(name) if Path(name).is_absolute() else Path(root) / name)
+        if profile["found"]:
+            break
     os.chdir(root)
     return cmd_audit(args, profile) if args.cmd == "audit" else cmd_diff(args, profile)
 

@@ -149,5 +149,84 @@ class TestEngMetricsAudit(unittest.TestCase):
         self.assertIn("CCN ", rows[0])
 
 
+def run_metrics(cwd, *args):
+    return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=cwd, capture_output=True, text=True)
+
+
+def profile_md(maturity="standard", quarantine="none", gates=""):
+    return (
+        "## Project Architecture Profile (Layer 2)\n\n"
+        f"- **Maturity:** `{maturity}`\n\n"
+        f"### Legacy Quarantine\n- `{quarantine}`\n\n"
+        f"{gates}"
+    )
+
+
+def lines(n):
+    return "".join(f"x{i} = {i}\n" for i in range(n))
+
+
+class TestEngMetricsReviewFixes(unittest.TestCase):
+    def test_hotfix_counts_lines_in_path_with_spaces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_git(tmp, "init")
+            commit_files(tmp, {"src/my module.py": lines(1)}, "init")
+            (Path(tmp) / "src/my module.py").write_text(lines(80), encoding="utf-8")
+            res = run_metrics(tmp, "diff", "--mode", "hotfix")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("[FAIL] Hotfix size", res.stdout)
+
+    def test_non_ascii_path_is_measured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_git(tmp, "init")
+            commit_files(tmp, {"src/configuración.py": lines(450)}, "init")
+            out = run_audit(tmp)
+        self.assertIn("src/configuración.py", extract_section(out, "File length (gate: 400)"))
+        self.assertNotIn("\\303", out)
+
+    def test_rename_out_of_quarantine_fails_feature_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_git(tmp, "init")
+            commit_files(tmp, {"AGENTS.md": profile_md(quarantine="legacy/"), "legacy/billing.py": lines(20)}, "init")
+            (Path(tmp) / "src").mkdir()
+            run_git(tmp, "mv", "legacy/billing.py", "src/billing.py")
+            res = run_metrics(tmp, "diff", "--mode", "feature")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("Quarantined path touched in feature: legacy/billing.py (moved to src/billing.py)", res.stdout)
+
+    def test_profile_without_gates_keeps_preset_for_maturity(self):
+        for maturity, gate in (("standard", "400"), ("critical", "300")):
+            with self.subTest(maturity=maturity), tempfile.TemporaryDirectory() as tmp:
+                run_git(tmp, "init")
+                commit_files(tmp, {"AGENTS.md": profile_md(maturity=maturity)}, "init")
+                out = run_audit(tmp)
+                self.assertIn(f"## File length (gate: {gate})", out)
+
+    def test_profile_read_from_claude_md_when_agents_md_has_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_git(tmp, "init")
+            commit_files(tmp, {"AGENTS.md": "# notes\n", "CLAUDE.md": profile_md(maturity="critical")}, "init")
+            (Path(tmp) / "a.py").write_text("a = 1\n", encoding="utf-8")
+            res = run_metrics(tmp, "diff", "--mode", "feature")
+        self.assertIn("maturity=critical", res.stdout)
+
+
+class TestInstall(unittest.TestCase):
+    def test_real_directory_is_not_nested_or_replaced(self):
+        with tempfile.TemporaryDirectory() as home:
+            existing = Path(home) / ".claude/skills/eng-audit"
+            existing.mkdir(parents=True)
+            (existing / "SKILL.md").write_text("old\n", encoding="utf-8")
+            (Path(home) / ".local/bin").mkdir(parents=True)
+            res = subprocess.run(
+                ["bash", str(REPO_ROOT / "install.sh"), "global"],
+                env={**os.environ, "HOME": home}, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("is a real directory", res.stderr)
+            self.assertEqual(sorted(p.name for p in existing.iterdir()), ["SKILL.md"])
+            self.assertTrue((Path(home) / ".claude/skills/eng-refactor").is_symlink())
+
+
 if __name__ == "__main__":
     unittest.main()

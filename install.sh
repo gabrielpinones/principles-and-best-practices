@@ -132,6 +132,10 @@ link_skill_to_dir() {
     return 0
   fi
 
+  if [ -e "$target_dir/$skill_name" ] && [ ! -L "$target_dir/$skill_name" ]; then
+    echo "Warning: $target_dir/$skill_name is a real directory, not a link; left as is (move it away and rerun)" >&2
+    return 0
+  fi
   ln -sfn "$AGENTS_SKILLS_DIR/$skill_name" "$target_dir/$skill_name"
 }
 
@@ -158,6 +162,10 @@ cmd_global() {
   for s in "${SKILLS[@]}"; do
     if [ ! -f "$REPO_DIR/skills/$s/SKILL.md" ]; then
       echo "Warning: missing $REPO_DIR/skills/$s/SKILL.md (skipped)" >&2
+      continue
+    fi
+    if [ -e "$AGENTS_SKILLS_DIR/$s" ] && [ ! -L "$AGENTS_SKILLS_DIR/$s" ]; then
+      echo "Warning: $AGENTS_SKILLS_DIR/$s is a real directory, not a link; skill $s not installed (move it away and rerun)" >&2
       continue
     fi
     ln -sfn "$REPO_DIR/skills/$s" "$AGENTS_SKILLS_DIR/$s"
