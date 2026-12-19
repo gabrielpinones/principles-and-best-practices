@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+"""Measure a repo against its Layer 2 Quality Gates (git + optional graphify graph)."""
+import argparse
+import csv
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from itertools import combinations
+from pathlib import Path
+
+GRAPH = Path("graphify-out/graph.json")
+EDGE_RELATIONS = {"imports_from", "calls", "references", "inherits", "implements"}
+EXCLUDE = re.compile(
+    r"(^|/)(graphify-out|node_modules|vendor|dist|build)/|(^|/)(LICENSE|COPYING|NOTICE)[^/]*$"
+    r"|(-lock\.json|-lock\.yaml|\.min\.js|\.(md|mdx|txt|rst|json|ya?ml|toml|csv|lock|svg|png|jpe?g|gif|ico))$"
+)
+TEST_FILE = re.compile(
+    r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|(^|/)tests?\.rs$|_test\.[^/]+$|\.(test|spec)\.[^/]+$"
+)
+VALIDATION = re.compile(
+    r"\b(validate\w*|validator|schema|assert\w*|raise|throw|guard|sanitize\w*|zod|pydantic|ValidationError|abort|panic!?)\b"
+    r"|\bif\b.*(\bnot\b|!|\bnull\b|\bNone\b|\bnil\b|\bundefined\b)"
+)
+
+# Preset values per maturity (templates/presets/*.md), used only when the repo has no profile.
+DEFAULT_GATES = {
+    "poc": {},
+    "standard": {"hotfix max diff": "50 lines, 3 files", "max file length": "400"},
+    "critical": {"hotfix max diff": "30 lines, 2 files", "max file length": "300"},
+}
+RUST_TEST_ATTR = re.compile(r"#\[cfg\(test\)\]\s*$")
+RUST_INLINE_MOD = re.compile(r"(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{\s*$")
+STYLE_OPEN = re.compile(r"<style[\s>]")
+STYLE_CLOSE = re.compile(r"</style>")
+STYLE_HOSTS = (".svelte", ".vue", ".html", ".htm")
+# Stylesheets hold no reasons to change of their own: out of hotspots and the length gate, like <style> blocks.
+STYLESHEET = re.compile(r"\.(css|scss|sass|less)$")
+
+failures = []
+
+
+def fail(msg):
+    failures.append(msg)
+    print(f"[FAIL] {msg}")
+
+
+def warn(msg):
+    print(f"[WARN] {msg}")
+
+
+def info(msg):
+    print(f"[INFO] {msg}")
+
+
+def git(*args):
+    # Binary files in a diff are not UTF-8; replace undecodable bytes instead of crashing.
+    res = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
+    if res.returncode != 0:
+        sys.exit(f"Error: git {' '.join(args)}: {res.stderr.strip()}")
+    return res.stdout
+
+
+# ---------- Layer 2 profile ----------
+
+def section(text, heading):
+    m = re.search(rf"^###\s+{heading}\b.*?$(.*?)(?=^##)", text + "\n##", re.M | re.S)
+    return m.group(1) if m else ""
+
+
+def load_profile(path):
+    profile = {
+        "maturity": "standard",
+        "quarantine": [],
+        "gates": dict(DEFAULT_GATES["standard"]),
+        "found": False,
+    }
+    if not path.is_file():
+        return profile
+    text = re.sub(r"<!--.*?-->", "", path.read_text(encoding="utf-8"), flags=re.S)
+    if "## Project Architecture Profile" not in text:
+        return profile
+    profile["gates"] = {}
+    profile["found"] = True
+    m = re.search(r"\*\*Maturity:\*\*\s*`(\w+)`", text)
+    if m:
+        profile["maturity"] = m.group(1)
+    for line in section(text, "Legacy Quarantine").splitlines():
+        m = re.match(r"\s*-\s*`([^`]+)`", line)
+        if m and m.group(1) != "none":
+            profile["quarantine"].append(m.group(1))
+    for line in section(text, "Quality Gates").splitlines():
+        m = re.match(r"\s*-\s*\*\*(.+?):\*\*\s*`([^`]*)`", line)
+        if m and m.group(2).strip() and not m.group(2).startswith("<"):
+            profile["gates"][m.group(1).strip().lower()] = m.group(2).strip()
+    return profile
+
+
+def gate_int(gates, key):
+    value = gates.get(key)
+    if value is None:
+        return None
+    m = re.match(r"\d+", value)
+    if not m:
+        sys.exit(f"Error: gate '{key}' must start with a number, got '{value}'")
+    return int(m.group())
+
+
+def gate_hotfix(gates):
+    value = gates.get("hotfix max diff")
+    if value is None:
+        return None
+    lines, files = re.search(r"(\d+)\s*lines?", value), re.search(r"(\d+)\s*files?", value)
+    if not lines and not files:
+        sys.exit(f"Error: gate 'hotfix max diff' must look like '50 lines, 3 files', got '{value}'")
+    return (int(lines.group(1)) if lines else None, int(files.group(1)) if files else None)
+
+
+def gate_forbidden(gates):
+    rules = []
+    for rule in gates.get("forbidden imports", "").split(";"):
+        if "->" not in rule:
+            continue
+        sources, targets = (
+            [x.strip() for x in side.split(",") if x.strip()] for side in rule.split("->", 1)
+        )
+        rules.append((sources, targets))
+    return rules
+
+
+def path_regex(pattern):
+    """`src/api/` matches that prefix; `**/` matches any depth (`**/routes/`, `backend/**/models/`)."""
+    out, rest = "", pattern.rstrip("/")
+    while rest:
+        if rest.startswith("**/"):
+            out, rest = out + "(?:[^/]+/)*", rest[3:]
+        elif rest[0] == "*":
+            out, rest = out + "[^/]*", rest[1:]
+        else:
+            out, rest = out + re.escape(rest[0]), rest[1:]
+    return re.compile(f"^{out}(?:/|$)")
+
+
+def under(path, patterns):
+    return any(path_regex(p).match(path) for p in patterns)
+
+
+# ---------- measurements ----------
+
+def line_count(path):
+    try:
+        return sum(1 for _ in Path(path).open(encoding="utf-8"))
+    except (UnicodeDecodeError, OSError):
+        return None
+
+
+def code_line_count(path):
+    """Lines for the length gate: skips inline Rust `#[cfg(test)] mod x { ... }` and `<style>` blocks in Svelte, Vue and HTML."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (UnicodeDecodeError, OSError):
+        return None
+    suffix = Path(path).suffix
+    if suffix != ".rs" and suffix not in STYLE_HOSTS:
+        return len(lines)
+    count, i = 0, 0
+    while i < len(lines):
+        line = lines[i]
+        if suffix == ".rs" and RUST_TEST_ATTR.match(line):
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and RUST_INLINE_MOD.match(lines[j]):
+                # Top-level module: its closing brace is the next `}` in column 0.
+                k = j + 1
+                while k < len(lines) and not re.match(r"\}\s*$", lines[k]):
+                    k += 1
+                i = k + 1
+                continue
+        if suffix in STYLE_HOSTS and STYLE_OPEN.match(line.lstrip()):
+            while i < len(lines) and not STYLE_CLOSE.search(lines[i]):
+                i += 1
+            i += 1
+            continue
+        count += 1
+        i += 1
+    return count
+
+
+def profile_note(profile):
+    if profile["found"]:
+        return None
+    gates = profile["gates"]
+    return (
+        "No Project Architecture Profile in AGENTS.md: using standard preset gates "
+        f"(max file length {gates['max file length']}, hotfix max diff {gates['hotfix max diff']}). "
+        "Add a profile with `install.sh init <repo> <preset>`."
+    )
+
+
+def load_graph():
+    """File-level edges as (src_file, line, dst_file), or None when no graph exists."""
+    if not GRAPH.is_file():
+        return None
+    data = json.loads(GRAPH.read_text(encoding="utf-8"))
+    files = {n["id"]: n.get("source_file") for n in data.get("nodes", [])}
+    edges = set()
+    for link in data.get("links", data.get("edges", [])):
+        if link.get("relation") not in EDGE_RELATIONS:
+            continue
+        src = link.get("source_file") or files.get(link.get("source"))
+        dst = files.get(link.get("target"))
+        if src and dst and src != dst and not EXCLUDE.search(src) and not EXCLUDE.search(dst):
+            loc = re.match(r"L(\d+)", link.get("source_location") or "")
+            edges.add((src, int(loc.group(1)) if loc else 0, dst))
+    return sorted(edges)
+
+
+def forbidden_edges(edges, rules):
+    return [(s, ln, d) for s, ln, d in edges if any(under(s, srcs) and under(d, dsts) for srcs, dsts in rules)]
+
+
+def print_table(headers, rows):
+    print("| " + " | ".join(headers) + " |")
+    print("|" + "---|" * len(headers))
+    for row in rows:
+        print("| " + " | ".join(str(c) for c in row) + " |")
+
+
+def lizard_complexity(files):
+    totals = Counter()
+    worst = {}
+    cwd = Path.cwd().resolve()
+    file_set = set(files)
+    for i in range(0, len(files), 200):
+        res = subprocess.run(
+            ["lizard", "--csv", *files[i : i + 200]],
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        for row in csv.reader(res.stdout.splitlines()):
+            if len(row) < 11:
+                continue
+            try:
+                ccn = int(row[1])
+                start = int(row[9])
+            except ValueError:
+                continue
+            path = Path(row[6]).as_posix()
+            if path not in file_set:
+                try:
+                    path = Path(row[6]).resolve().relative_to(cwd).as_posix()
+                except ValueError:
+                    continue
+            if path not in file_set:
+                continue
+            totals[path] += ccn
+            if path not in worst or ccn > worst[path][0]:
+                worst[path] = (ccn, row[7], start)
+    return {f: (totals[f], worst[f]) for f in totals}
+
+
+def change_coupling(window, tracked_set):
+    revisions = Counter()
+    pairs = Counter()
+    for entry in git("log", f"--since={window} ago", "--name-only", "--pretty=format:%x00%H").split("\x00"):
+        lines = entry.splitlines()
+        if len(lines) < 2:
+            continue
+        files = sorted({f for f in lines[1:] if f in tracked_set})
+        if not files or len(files) > 30:
+            continue
+        for f in files:
+            revisions[f] += 1
+        for pair in combinations(files, 2):
+            pairs[pair] += 1
+    coupled = [
+        (shared, shared / min(revisions[a], revisions[b]), a, b)
+        for (a, b), shared in pairs.items()
+        if shared >= 3
+    ]
+    coupled.sort(key=lambda x: (-x[0], -x[1], x[2], x[3]))
+    return coupled
+
+
+def single_owners(window, tracked_set):
+    authors = set()
+    by_file = defaultdict(Counter)
+    for entry in git("log", f"--since={window} ago", "--name-only", "--pretty=format:%x00%aE").split("\x00"):
+        lines = entry.splitlines()
+        if not lines:
+            continue
+        email = lines[0].strip().lower()
+        if not email:
+            continue
+        authors.add(email)
+        for f in {p for p in lines[1:] if p in tracked_set}:
+            by_file[f][email] += 1
+    if len(authors) < 2:
+        return None
+    flagged = []
+    for f, counts in by_file.items():
+        total = sum(counts.values())
+        if total < 3:
+            continue
+        top = counts.most_common(1)[0][1]
+        if top * 5 >= total * 4:
+            flagged.append((total, top / total, f))
+    flagged.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    return flagged
+
+
+# ---------- audit ----------
+
+def cmd_audit(args, profile):
+    gates = profile["gates"]
+    window = args.window or gates.get("churn window", "6 months")
+    print(f"# eng-metrics audit · maturity={profile['maturity']} · churn window={window}\n")
+    if note := profile_note(profile):
+        info(note + "\n")
+
+    # Tests are long and churn with the code they cover: keep them out of hotspots and the length gate.
+    candidates = [
+        f for f in git("ls-files").splitlines()
+        if not EXCLUDE.search(f) and not TEST_FILE.search(f) and Path(f).is_file()
+    ]
+    tracked = [f for f in candidates if not STYLESHEET.search(f)]
+    stylesheets = sorted(f for f in candidates if STYLESHEET.search(f))
+    if stylesheets:
+        listed = ", ".join(stylesheets[:5]) + (f" (+{len(stylesheets) - 5} more)" if len(stylesheets) > 5 else "")
+        info(f"Stylesheets left out of hotspots and file length: {listed}\n")
+    tracked_set = set(tracked)
+    churn = Counter(
+        f for f in git("log", f"--since={window} ago", "--name-only", "--pretty=format:").splitlines()
+        if f in tracked_set
+    )
+    sizes = {f: n for f in tracked if (n := code_line_count(f)) is not None}
+
+    print("## Hotspots (commits x lines)\n")
+    hot = sorted(((churn[f] * sizes[f], churn[f], sizes[f], f) for f in churn if f in sizes), reverse=True)[: args.top]
+    if hot:
+        print_table(["File", "Commits", "Lines", "Score"], [(f"`{f}`", c, n, s) for s, c, n, f in hot])
+    else:
+        info(f"No commits in the last {window}.")
+
+    print("\n## Hotspots (commits x complexity)\n")
+    ccn_hot = []
+    if shutil.which("lizard") is None:
+        info("lizard not installed: complexity hotspots skipped (uv tool install lizard).")
+    else:
+        churned_files = sorted(f for f in churn if f in sizes)
+        if not churned_files:
+            info(f"No commits in the last {window}.")
+        else:
+            ccn_map = lizard_complexity(churned_files)
+            ccn_hot = sorted(
+                ((churn[f] * total, churn[f], total, worst, f) for f, (total, worst) in ccn_map.items()),
+                key=lambda x: (-x[0], -x[1], -x[2], x[4]),
+            )[: args.top]
+            if ccn_hot:
+                print_table(
+                    ["File", "Commits", "Total CCN", "Worst function", "Score"],
+                    [(f"`{f}`", c, t, f"`{name}:{ln}` CCN {w}", s) for s, c, t, (w, name, ln), f in ccn_hot],
+                )
+            else:
+                info("No functions parsed by lizard in churned files.")
+
+    max_len = gate_int(gates, "max file length")
+    print(f"\n## File length (gate: {max_len or 'not declared'})\n")
+    long_files = sorted(((n, f) for f, n in sizes.items() if max_len and n > max_len), reverse=True)
+    if max_len is None:
+        top = sorted(((n, f) for f, n in sizes.items()), reverse=True)[:5]
+        info("Longest: " + ", ".join(f"{f} ({n})" for n, f in top))
+    elif long_files:
+        print_table(["File", "Lines", "Churn"], [(f"`{f}`", n, churn.get(f, 0)) for n, f in long_files[: args.top]])
+    else:
+        info(f"No file over {max_len} lines.")
+
+    print("\n## Change coupling (files changed together)\n")
+    coupled = change_coupling(window, tracked_set)
+    if coupled:
+        print_table(
+            ["File A", "File B", "Shared commits", "Degree"],
+            [(f"`{a}`", f"`{b}`", shared, f"{round(degree * 100)}%") for shared, degree, a, b in coupled[:10]],
+        )
+    else:
+        info("No file pairs changed together 3+ times.")
+
+    print("\n## Single owner (bus factor)\n")
+    owners = single_owners(window, tracked_set)
+    if owners is None:
+        info("Single-author history in the window: ownership not measured.")
+    elif owners:
+        hotspots = {f for _, _, _, f in hot} | {f for _, _, _, _, f in ccn_hot}
+        print_table(
+            ["File", "Commits", "Owner share (%)", "In hotspots"],
+            [(f"`{f}`", c, f"{round(share * 100)}%", "yes" if f in hotspots else "no") for c, share, f in owners[: args.top]],
+        )
+    else:
+        info("No file with 3+ commits has an owner at 80%+.")
+
+    edges = load_graph()
+    print("\n## Coupling (graphify)\n")
+    if edges is None:
+        info(f"No {GRAPH}: skipped fan-in/fan-out, forbidden imports, and legacy leakage. Build it with /graphify.")
+        return 0
+    built = json.loads(GRAPH.read_text(encoding="utf-8")).get("built_at_commit")
+    head = git("rev-parse", "HEAD").strip()
+    if built and built != head:
+        warn(f"Graph built at {built[:8]}, HEAD is {head[:8]}: run `graphify update .` for current numbers.")
+
+    fan_in, fan_out = defaultdict(set), defaultdict(set)
+    for s, _, d in edges:
+        fan_out[s].add(d)
+        fan_in[d].add(s)
+    rows = sorted(((len(fan_in[f]), len(fan_out[f]), churn.get(f, 0), f) for f in set(fan_in) | set(fan_out)), reverse=True)
+    print_table(["File", "Fan-in", "Fan-out", "Churn"], [(f"`{f}`", i, o, c) for i, o, c, f in rows[: args.top]])
+
+    rules = gate_forbidden(gates)
+    print(f"\n## Forbidden imports ({len(rules)} rule(s) declared)\n")
+    bad = forbidden_edges(edges, rules)
+    if not rules:
+        info("No `Forbidden imports` gate declared.")
+    elif bad:
+        verdict = "FAIL (critical: 0 allowed)" if profile["maturity"] == "critical" else "report"
+        print(f"{len(bad)} edge(s), verdict: {verdict}\n")
+        for s, ln, d in bad:
+            print(f"- `{s}:{ln}` -> `{d}`")
+    else:
+        info("None.")
+
+    print("\n## Legacy leakage\n")
+    quarantine = profile["quarantine"]
+    leaks = [(s, ln, d) for s, ln, d in edges if under(d, quarantine) and not under(s, quarantine)]
+    if not quarantine:
+        info("No Legacy Quarantine paths declared.")
+    elif leaks:
+        for s, ln, d in leaks:
+            print(f"- `{s}:{ln}` -> `{d}`")
+    else:
+        info("No code outside quarantine depends on it directly.")
+    return 0
+
+
+# ---------- diff ----------
+
+def parse_diff(ref):
+    """Return {file: {"added": set(new line numbers), "removed": [(old line, text)], "status": X}}."""
+    changes = {}
+    for line in git("diff", "--name-status", "-M", ref).splitlines():
+        parts = line.split("\t")
+        changes[parts[-1]] = {"added": set(), "removed": [], "status": parts[0][0]}
+    for f in git("ls-files", "--others", "--exclude-standard").splitlines():
+        n = line_count(f) or 0
+        changes[f] = {"added": set(range(1, n + 1)), "removed": [], "status": "A"}
+
+    current, old_ln, new_ln, header = None, 0, 0, False
+    for line in git("diff", "-U0", "-M", "--no-color", "--no-prefix", ref).splitlines():
+        if line.startswith("diff --git "):
+            header = True
+        elif header and line.startswith(("--- ", "+++ ")):
+            if line[4:] != "/dev/null":
+                current = line[4:]
+        elif line.startswith("@@"):
+            header = False
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            old_ln, new_ln = int(m.group(1)), int(m.group(2))
+        elif current in changes and line.startswith("+"):
+            changes[current]["added"].add(new_ln)
+            new_ln += 1
+        elif current in changes and line.startswith("-"):
+            changes[current]["removed"].append((old_ln, line[1:]))
+            old_ln += 1
+    return {f: c for f, c in changes.items() if not EXCLUDE.search(f)}
+
+
+def cmd_diff(args, profile):
+    gates, maturity, mode = profile["gates"], profile["maturity"], args.mode
+    poc = maturity == "poc"
+    ref = git("merge-base", args.base, "HEAD").strip() if args.base != "HEAD" else "HEAD"
+    changes = parse_diff(ref)
+    added = sum(len(c["added"]) for c in changes.values())
+    removed = sum(len(c["removed"]) for c in changes.values())
+    print(f"# eng-metrics diff · mode={mode} · maturity={maturity} · base={args.base}\n")
+    info(f"Changed: {len(changes)} file(s), +{added} -{removed}")
+    if note := profile_note(profile):
+        info(note)
+    if not changes:
+        print("\nResult: PASS (empty diff)")
+        return 0
+
+    def judge(msg):
+        (warn if poc else fail)(msg)
+
+    if mode == "hotfix":
+        limit = gate_hotfix(gates)
+        size = f"{added + removed} lines / {len(changes)} files"
+        if limit is None:
+            info(f"Hotfix size: {size} (no gate declared)")
+        elif (limit[0] and added + removed > limit[0]) or (limit[1] and len(changes) > limit[1]):
+            judge(f"Hotfix size {size} exceeds gate {gates['hotfix max diff']}")
+        else:
+            info(f"Hotfix size {size} within gate {gates['hotfix max diff']}")
+
+    if mode in ("feature", "hotfix"):
+        for f in sorted(f for f in changes if under(f, profile["quarantine"])):
+            fail(f"Quarantined path touched in {mode}: {f}")
+
+    if mode == "refactor":
+        if not args.scope:
+            warn("No --scope given: locked scope not checked.")
+        new_tests = {f for f, c in changes.items() if TEST_FILE.search(f) and c["status"] == "A"}
+        for f in sorted(f for f in changes if args.scope and not under(f, args.scope) and f not in new_tests):
+            fail(f"Outside locked scope: {f}")
+        for f, c in sorted(changes.items()):
+            if TEST_FILE.search(f) and c["status"] != "A" and c["removed"]:
+                warn(f"Existing test changed ({len(c['removed'])} line(s) removed): {f} — possible behavior change")
+
+    for f, c in sorted(changes.items()):
+        if TEST_FILE.search(f):
+            continue
+        for ln, text in c["removed"]:
+            if VALIDATION.search(text):
+                warn(f"Removed validation-like line {f}:{ln}: {text.strip()[:100]}")
+
+    max_len = gate_int(gates, "max file length")
+    if max_len:
+        for f in sorted(f for f in changes if not STYLESHEET.search(f)):
+            n = code_line_count(f) if Path(f).is_file() else None
+            if n and n > max_len and changes[f]["added"]:
+                warn(f"{f} has {n} code lines (gate {max_len})")
+
+    rules = gate_forbidden(gates)
+    edges = load_graph() if rules else None
+    if rules and edges is None:
+        info(f"Forbidden imports not checked: no {GRAPH}.")
+    elif rules:
+        stale = {f for f in changes if Path(f).is_file() and Path(f).stat().st_mtime > GRAPH.stat().st_mtime}
+        if stale:
+            warn(f"Graph older than {len(stale)} changed file(s): run `graphify update .` first.")
+        for s, ln, d in forbidden_edges(edges, rules):
+            if s in changes and ln in changes[s]["added"]:
+                (warn if s in stale else judge)(f"New forbidden import {s}:{ln} -> {d}" + (" (stale graph)" if s in stale else ""))
+
+    coverage = gates.get("coverage")
+    if coverage:
+        info(f"Coverage gate: run `{coverage}`")
+    elif maturity == "critical":
+        warn("Maturity critical without a `Coverage` gate.")
+
+    print(f"\nResult: {'FAIL (' + str(len(failures)) + ')' if failures else 'PASS'}")
+    return 1 if failures else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="eng-metrics", description=__doc__)
+    parser.add_argument("--profile", default="AGENTS.md", help="Layer 2 profile, relative to the repo root (default: AGENTS.md)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    audit = sub.add_parser("audit", help="Read-only repo metrics: hotspots, file length, coupling, layer leaks")
+    audit.add_argument("--window", help="Churn window, e.g. '6 months' (default: profile gate or 6 months)")
+    audit.add_argument("--top", type=int, default=15)
+    diff = sub.add_parser("diff", help="Check the current change against the active mode and gates")
+    diff.add_argument("--mode", required=True, choices=["feature", "hotfix", "refactor"])
+    diff.add_argument("--base", default="HEAD", help="Compare against merge-base with this ref (default: HEAD)")
+    diff.add_argument("--scope", nargs="+", default=[], help="Locked paths for refactor mode")
+    args = parser.parse_args()
+
+    if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
+        sys.exit("Error: run eng-metrics inside a git repository.")
+    root = git("rev-parse", "--show-toplevel").strip()
+    profile = load_profile(Path(args.profile) if Path(args.profile).is_absolute() else Path(root) / args.profile)
+    os.chdir(root)
+    return cmd_audit(args, profile) if args.cmd == "audit" else cmd_diff(args, profile)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
