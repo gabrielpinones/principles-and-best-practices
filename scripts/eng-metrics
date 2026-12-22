@@ -486,6 +486,11 @@ def parse_diff(ref):
     return {f: c for f, c in changes.items() if not EXCLUDE.search(f)}
 
 
+def is_test_change(path, change):
+    """A production file renamed into a test path is still a production change."""
+    return bool(TEST_FILE.search(path) and (change["old"] is None or TEST_FILE.search(change["old"])))
+
+
 def cmd_diff(args, profile):
     gates, maturity, mode = profile["gates"], profile["maturity"], args.mode
     poc = maturity == "poc"
@@ -506,10 +511,16 @@ def cmd_diff(args, profile):
 
     if mode == "hotfix":
         limit = gate_hotfix(gates)
-        size = f"{added + removed} lines / {len(changes)} files"
+        # Test files stay out of the size gate, so the regression test does not push a fix over the limit.
+        # Tests inside production files (Rust `#[cfg(test)]`) still count.
+        code = [c for f, c in changes.items() if not is_test_change(f, c)]
+        code_lines = sum(len(c["added"]) + len(c["removed"]) for c in code)
+        size = f"{code_lines} lines / {len(code)} files"
+        if len(code) < len(changes):
+            info(f"Tests, not counted in hotfix size: {added + removed - code_lines} lines / {len(changes) - len(code)} files")
         if limit is None:
             info(f"Hotfix size: {size} (no gate declared)")
-        elif (limit[0] and added + removed > limit[0]) or (limit[1] and len(changes) > limit[1]):
+        elif (limit[0] and code_lines > limit[0]) or (limit[1] and len(code) > limit[1]):
             judge(f"Hotfix size {size} exceeds gate {gates['hotfix max diff']}")
         else:
             info(f"Hotfix size {size} within gate {gates['hotfix max diff']}")
@@ -518,7 +529,12 @@ def cmd_diff(args, profile):
         for f, c in sorted(changes.items()):
             for p in (f, c["old"]):
                 if p and under(p, profile["quarantine"]):
-                    fail(f"Quarantined path touched in {mode}: {p}" + (f" (moved to {f})" if p != f else ""))
+                    msg = f"Quarantined path touched in {mode}: {p}" + (f" (moved to {f})" if p != f else "")
+                    # hotfix may patch legacy in place; moving, adding or deleting files there is a refactor.
+                    if mode == "hotfix" and c["status"] == "M":
+                        warn(f"{msg} — needs user approval")
+                    else:
+                        fail(msg)
 
     if mode == "refactor":
         if not args.scope:
@@ -530,12 +546,11 @@ def cmd_diff(args, profile):
             for p in (f, c["old"]):
                 if p and not under(p, args.scope):
                     fail(f"Outside locked scope: {p}" + (f" (moved to {f})" if p != f else ""))
-        for f, c in sorted(changes.items()):
-            if TEST_FILE.search(f) and c["status"] != "A" and c["removed"]:
-                warn(f"Existing test changed ({len(c['removed'])} line(s) removed): {f} — possible behavior change")
 
     for f, c in sorted(changes.items()):
-        if TEST_FILE.search(f):
+        if is_test_change(f, c):
+            if c["removed"]:
+                warn(f"Existing test changed ({len(c['removed'])} line(s) removed): {f} — possible behavior change")
             continue
         for ln, text in c["removed"]:
             if VALIDATION.search(text):

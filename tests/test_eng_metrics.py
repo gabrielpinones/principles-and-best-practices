@@ -211,6 +211,75 @@ class TestEngMetricsReviewFixes(unittest.TestCase):
         self.assertIn("maturity=critical", res.stdout)
 
 
+class TestDiffClosingGates(unittest.TestCase):
+    def test_hotfix_size_excludes_test_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_git(tmp, "init")
+            commit_files(tmp, {"src/app.py": lines(1)}, "init")
+            (Path(tmp) / "src/app.py").write_text(lines(5), encoding="utf-8")
+            (Path(tmp) / "tests").mkdir()
+            for i in range(4):
+                (Path(tmp) / f"tests/test_app{i}.py").write_text(lines(30), encoding="utf-8")
+            res = run_metrics(tmp, "diff", "--mode", "hotfix")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("Hotfix size 4 lines / 1 files", res.stdout)
+        self.assertIn("120 lines / 4 files", res.stdout)
+
+    def test_hotfix_over_limit_fails_even_with_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_git(tmp, "init")
+            commit_files(tmp, {"src/app.py": lines(1)}, "init")
+            (Path(tmp) / "src/app.py").write_text(lines(80), encoding="utf-8")
+            (Path(tmp) / "test_app.py").write_text(lines(5), encoding="utf-8")
+            res = run_metrics(tmp, "diff", "--mode", "hotfix")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("[FAIL] Hotfix size 79 lines / 1 files", res.stdout)
+
+    def test_removed_test_lines_warn_in_every_mode(self):
+        for mode in ("feature", "hotfix", "refactor"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                run_git(tmp, "init")
+                commit_files(tmp, {"tests/test_app.py": lines(5), "tests/test_b.py": lines(5)}, "init")
+                (Path(tmp) / "tests/test_app.py").unlink()
+                (Path(tmp) / "tests/test_b.py").write_text(lines(3), encoding="utf-8")
+                res = run_metrics(tmp, "diff", "--mode", mode)
+                self.assertEqual(res.returncode, 0, res.stdout)
+                self.assertIn("[WARN] Existing test changed (5 line(s) removed): tests/test_app.py", res.stdout)
+                self.assertIn("[WARN] Existing test changed (2 line(s) removed): tests/test_b.py", res.stdout)
+
+    def test_quarantine_fails_feature_and_warns_hotfix(self):
+        for mode, code, level in (("feature", 1, "FAIL"), ("hotfix", 0, "WARN")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                run_git(tmp, "init")
+                commit_files(tmp, {"AGENTS.md": profile_md(quarantine="legacy/"), "legacy/a.py": lines(2)}, "init")
+                (Path(tmp) / "legacy/a.py").write_text(lines(3), encoding="utf-8")
+                res = run_metrics(tmp, "diff", "--mode", mode)
+                self.assertEqual(res.returncode, code, res.stdout)
+                self.assertIn(f"[{level}] Quarantined path touched in {mode}: legacy/a.py", res.stdout)
+
+    def test_production_file_renamed_into_tests_still_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_git(tmp, "init")
+            commit_files(tmp, {"src/auth.py": lines(300)}, "init")
+            (Path(tmp) / "tests").mkdir()
+            run_git(tmp, "mv", "src/auth.py", "tests/auth.py")
+            (Path(tmp) / "tests/auth.py").write_text(lines(380), encoding="utf-8")
+            res = run_metrics(tmp, "diff", "--mode", "hotfix")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("[FAIL] Hotfix size 80 lines / 1 files", res.stdout)
+
+    def test_hotfix_cannot_move_or_delete_quarantined_files(self):
+        for args in (("mv", "legacy/a.py", "src/a.py"), ("rm", "legacy/a.py")):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                run_git(tmp, "init")
+                commit_files(tmp, {"AGENTS.md": profile_md(quarantine="legacy/"), "legacy/a.py": lines(20)}, "init")
+                (Path(tmp) / "src").mkdir()
+                run_git(tmp, *args)
+                res = run_metrics(tmp, "diff", "--mode", "hotfix")
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertIn("[FAIL] Quarantined path touched in hotfix: legacy/a.py", res.stdout)
+
+
 class TestInstall(unittest.TestCase):
     def test_real_directory_is_not_nested_or_replaced(self):
         with tempfile.TemporaryDirectory() as home:

@@ -4,6 +4,8 @@
 - State assumptions, tradeoffs, and ambiguities before editing. If uncertain or multiple valid interpretations exist, stop and ask.
 - Push back if a simpler approach solves the problem.
 - Define verifiable success criteria before coding (repro test for bugs, contract tests for features, before/after checks for refactors). For multi-step work, state a brief `step -> verify` plan.
+- Hard-to-reverse changes (destructive migrations, breaking public contracts, data deletion): get user confirmation first and state the rollback.
+- New dependency: justify it against the standard library and what the repo already installs.
 
 ### 2. Principle Precedence (Conflict Resolution)
 Apply in strict order when principles collide:
@@ -12,11 +14,11 @@ Apply in strict order when principles collide:
 3. **AHA & Rule of Three > DRY**: Allow duplication until a 3rd distinct use case shares the same business reason to change. Prefer duplication over wrong abstractions.
 4. **SOLID, GRASP & Composition (On Demand)**: Apply at real module boundaries, when a 2nd concrete implementation is required, or in explicit `refactor` / `greenfield` modes. Prefer composition over inheritance and respect Law of Demeter across modules.
 
-**Reliability defaults (not tie-breakers):** Favor immutability, pure domain logic, CQS (separate state mutations from queries), and idempotency on writes and network calls.
+**Reliability defaults (not tie-breakers):** Favor immutability, pure domain logic, CQS (separate state mutations from queries), and idempotency on writes and network calls. Never swallow errors: propagate them or handle them with context; no empty `catch`, no silent fallback.
 
 ### 3. Legacy Quarantine (Strangler Boundary)
 - Never propagate broken legacy patterns into new code solely to match existing style.
-- Never rewrite adjacent legacy code during `feature` or `hotfix` tasks.
+- Never rewrite adjacent legacy code during `feature` or `hotfix` tasks. A bug inside legacy may be fixed there in `hotfix`, with a minimal diff and user approval.
 - Isolate new code behind a clean boundary/adapter. Report unrelated dead code or debt without deleting or editing it.
 
 ### 4. Execution Modes (State Machine)
@@ -41,6 +43,13 @@ Check project `CLAUDE.md` / `AGENTS.md` for `## Project Architecture Profile`:
 - **Maturity:** `poc` (KISS/speed; suspend SOLID, DRY, and coverage targets; still validate untrusted input: users, network, webhooks) | `standard` *(default)* | `critical` (strict boundaries, ACID/idempotency, mandatory review before merge).
 - **Primary Style:** Decides rich-domain OOP (Tell, Don't Ask) vs. functional core (plain data + pure functions). Do not mix styles within one layer.
 - **Layers:** Apply layer-specific paradigms only inside declared paths (e.g., UI -> Atomic/SoC, Domain -> Pure/CQS, Data -> ACID/BASE).
-- **Quarantine:** Treat listed legacy paths as read-only outside explicit `refactor` tasks.
+- **Quarantine:** Treat listed legacy paths as read-only outside explicit `refactor` tasks and user-approved `hotfix` fixes.
 - **No profile:** Apply the preset gates for the inferred maturity (`standard`: 400-line files, 50 lines / 3 files per hotfix; `critical`: 300, 30 / 2; `poc`: none), state it, and suggest `install.sh init <repo> <preset>`.
-- **Quality Gates:** Thresholds live in Layer 2. Before closing `feature` / `hotfix` / `refactor` work, run `eng-metrics diff --mode <mode>` if available and report every `[FAIL]` and `[WARN]`. Never weaken a gate to pass.
+- **Quality Gates:** Thresholds live in Layer 2. Never weaken a gate to pass.
+
+### 6. Closing a Change
+Before closing `feature` / `hotfix` / `refactor` work:
+- **Verify:** run the profile's `Verification Commands` (or the repo's own test and lint commands) and report the actual result. Name anything you could not run.
+- **Measure:** run `eng-metrics diff --mode <mode>` if available and report every `[FAIL]` and `[WARN]`.
+- **Test integrity:** never delete, skip, or weaken a test to make it pass. If expected behavior changed, say so and update the test for that reason.
+- **Bugs:** fix the root cause and leave a regression test. If urgency forces a mitigation, or a test is not feasible, say so and name what remains.

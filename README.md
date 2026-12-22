@@ -47,7 +47,7 @@ Stacking generic clean-code skills causes predictable agent failures:
 
 | Layer | Location | Scope | Responsibility |
 |---|---|---|---|
-| **Layer 1: Core** | `rules/engineering-core.md` | Global (`CLAUDE.md` / `AGENTS.md`) | Invariants, conflict precedence, 5-mode state machine, legacy quarantine, Layer 2 contract. |
+| **Layer 1: Core** | `rules/engineering-core.md` | Global (`CLAUDE.md` / `AGENTS.md`) | Invariants, conflict precedence, 5-mode state machine, legacy quarantine, Layer 2 contract, closing checks. |
 | **Layer 2: Project Profile** | `templates/` -> `<repo>/AGENTS.md` | Per repository | Declares `maturity` (`poc`, `standard`, `critical`), path-scoped `Layer Map`, `Legacy Quarantine` paths, `Verification Commands`, and `Quality Gates`. |
 | **Layer 3: Mode Skills** | `skills/eng-*/SKILL.md` | On-demand (`/eng-*`) | Heavy phase workflows loaded only when needed (`bootstrap`, `refactor`, `audit`). Only their short descriptions are loaded otherwise. |
 
@@ -159,12 +159,13 @@ The profile is read from `AGENTS.md`, or from `CLAUDE.md` when `AGENTS.md` has n
 
 | Check (`diff`) | `poc` | `standard` | `critical` |
 |---|---|---|---|
-| Quarantined path touched in `feature` / `hotfix` | FAIL | FAIL | FAIL |
+| Quarantined path touched in `feature`; moved, added, or deleted in `hotfix` | FAIL | FAIL | FAIL |
+| Quarantined file edited in place in `hotfix` (needs user approval) | WARN | WARN | WARN |
 | File outside `--scope` in `refactor` (new test files exempt) | FAIL | FAIL | FAIL |
-| `Hotfix max diff` | WARN | FAIL (`50 lines, 3 files`) | FAIL (`30 lines, 2 files`) |
+| `Hotfix max diff` (test files not counted) | WARN | FAIL (`50 lines, 3 files`) | FAIL (`30 lines, 2 files`) |
 | New `Forbidden imports` edge on an added line | WARN | FAIL | FAIL |
 | Removed validation-like line (`raise`, `throw`, `validate`, `if x is None`, ...) | WARN | WARN | WARN |
-| Existing test lines removed in `refactor` | WARN | WARN | WARN |
+| Existing test lines removed, any mode | WARN | WARN | WARN |
 | Changed file over `Max file length` | WARN | WARN (`400`) | WARN (`300`) |
 | `Coverage` command | optional | optional | required (WARN if missing) |
 
@@ -172,7 +173,7 @@ The profile is read from `AGENTS.md`, or from `CLAUDE.md` when `AGENTS.md` has n
 
 The validation and test checks are regex heuristics: they flag lines for review and never fail the run. `eng-metrics` does not run the coverage command; it prints it.
 
-`audit` skips docs, data, lockfiles, and test files (including Rust `tests.rs`) for hotspots and file length; tests still count in `diff`. File length counts code lines: inline Rust `#[cfg(test)] mod ... { }` blocks and `<style>` blocks in Svelte, Vue and HTML files are left out, in `audit` and in the `diff` length warning. Stylesheets (`.css`, `.scss`, `.sass`, `.less`) are left out of hotspots and file length for the same reason; `audit` lists them in an `[INFO]` line. Inline `<script>` in HTML still counts as code.
+`audit` skips docs, data, lockfiles, and test files (including Rust `tests.rs`) for hotspots and file length. `diff` checks test files for removed lines and leaves them out of the hotfix size; inline Rust test modules still count there. File length counts code lines: inline Rust `#[cfg(test)] mod ... { }` blocks and `<style>` blocks in Svelte, Vue and HTML files are left out, in `audit` and in the `diff` length warning. Stylesheets (`.css`, `.scss`, `.sass`, `.less`) are left out of hotspots and file length for the same reason; `audit` lists them in an `[INFO]` line. Inline `<script>` in HTML still counts as code.
 
 ### Metrics on an existing repo
 

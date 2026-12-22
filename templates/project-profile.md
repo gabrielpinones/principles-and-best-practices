@@ -14,7 +14,7 @@ Apply paradigm rules strictly within their declared paths. `**/` matches any dep
 | **UI** | `**/components/`, `**/ui/` | Atomic Design, Composition, SoC | No business rules or direct DB/API persistence logic |
 | **Data / Infra** | `**/models/`, `**/repositories/`, `**/db/`, `**/database/`, `**/infra/` | ACID (transactional) / BASE (cache, search) | Explicit transactions on multi-step writes; Twelve-Factor env config |
 
-### Legacy Quarantine (Read-Only Outside `refactor`)
+### Legacy Quarantine (Read-Only Outside `refactor` and Approved `hotfix`)
 - `none` <!-- Replace with legacy paths, e.g. `src/legacy/`, `app/OldBilling/` -->
 - New features touching quarantined modules must use an adapter/strangler boundary.
 
