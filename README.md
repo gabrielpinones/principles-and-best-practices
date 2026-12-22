@@ -1,8 +1,38 @@
 # Principles & Best Practices for Coding Agents
 
-A lightweight, 3-layer engineering rule system for coding agents (Claude Code, Antigravity CLI, and other `AGENTS.md`-compatible tools).
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Instead of dumping conflicting software principles into a single prompt, this kit resolves principle collisions via **strict precedence**, treats development phases as a **state machine**, scopes paradigms by **repository layer and maturity**, and loads heavy workflows only **on demand**.
+A 3-layer engineering rule system for coding agents: Claude Code, Codex, Antigravity CLI, and other tools that read `AGENTS.md`.
+
+It gives the agent a fixed order for resolving conflicts between principles, a set of execution modes (feature, hotfix, refactor, and so on), per-repository rules, and a CLI, `eng-metrics`, that checks each change against declared thresholds.
+
+## Contents
+
+- [Quick Start](#quick-start)
+- [Why This Exists](#why-this-exists)
+- [Architecture](#architecture)
+- [Principle Precedence](#principle-precedence)
+- [Execution Modes](#execution-modes)
+- [Installation](#installation)
+- [Metrics and Quality Gates](#metrics-and-quality-gates)
+- [Scope and Companion Skills](#scope-and-companion-skills)
+- [Repository Layout](#repository-layout)
+- [Development](#development)
+- [License](#license)
+
+## Quick Start
+
+```bash
+git clone https://github.com/gabrielpinones/principles-and-best-practices.git
+cd principles-and-best-practices
+./install.sh global                               # rule, skills, and eng-metrics
+./install.sh init /path/to/your-repo backend-api  # project profile
+
+cd /path/to/your-repo
+eng-metrics audit
+```
+
+`global` creates symlinks into the clone, so keep the directory in place. See [Installation](#installation) for the files it changes.
 
 ## Why This Exists
 
@@ -13,22 +43,22 @@ Stacking generic clean-code skills causes predictable agent failures:
 - **No Legacy Isolation:** "match existing style" propagates broken legacy patterns into new modules.
 - **Skill Overlap:** bundled code-review and security prompts collide with dedicated review/security skills.
 
-## 3-Layer Architecture
+## Architecture
 
 | Layer | Location | Scope | Responsibility |
 |---|---|---|---|
 | **Layer 1: Core** | `rules/engineering-core.md` | Global (`CLAUDE.md` / `AGENTS.md`) | Invariants, conflict precedence, 5-mode state machine, legacy quarantine, Layer 2 contract. |
 | **Layer 2: Project Profile** | `templates/` -> `<repo>/AGENTS.md` | Per repository | Declares `maturity` (`poc`, `standard`, `critical`), path-scoped `Layer Map`, `Legacy Quarantine` paths, `Verification Commands`, and `Quality Gates`. |
-| **Layer 3: Mode Skills** | `skills/eng-*/SKILL.md` | On-demand (`/eng-*`) | Heavy phase workflows loaded only when needed (`bootstrap`, `refactor`, `audit`). Zero startup token overhead on routine edits. |
+| **Layer 3: Mode Skills** | `skills/eng-*/SKILL.md` | On-demand (`/eng-*`) | Heavy phase workflows loaded only when needed (`bootstrap`, `refactor`, `audit`). Only their short descriptions are loaded otherwise. |
 
-## Principle Precedence (Conflict Resolution)
+## Principle Precedence
 
 When principles collide, Layer 1 enforces this strict order:
 
-1. **Fail Fast & Defensive Boundaries > KISS/YAGNI** — never skip validation at external inputs (API, DB, CLI, webhooks, parsers).
-2. **KISS & YAGNI > SOLID** — default to the simplest working implementation.
-3. **AHA & Rule of Three > DRY** — prefer duplication over premature or wrong abstractions.
-4. **SOLID, GRASP & Composition (On Demand)** — apply at real boundaries, when a 2nd concrete implementation appears, or in explicit `refactor`/`greenfield` modes.
+1. **Fail Fast & Defensive Boundaries > KISS/YAGNI**: never skip validation at external inputs (API, DB, CLI, webhooks, parsers).
+2. **KISS & YAGNI > SOLID**: default to the simplest working implementation.
+3. **AHA & Rule of Three > DRY**: prefer duplication over premature or wrong abstractions.
+4. **SOLID, GRASP & Composition (On Demand)**: apply at real boundaries, when a 2nd concrete implementation appears, or in explicit `refactor`/`greenfield` modes.
 
 **Reliability defaults (not tie-breakers):** immutability, pure domain logic, CQS, and idempotency on writes/network calls.
 
@@ -42,51 +72,32 @@ When principles collide, Layer 1 enforces this strict order:
 | `refactor` | SOLID, GRASP, Composition, LoD, CQS, scoped Boy Scout | Extreme YAGNI, single-function limit (within scope) | `/eng-refactor` |
 | `audit` | Read-only structural analysis weighted by `Risk x Change Frequency` | Direct edits, theoretical purism | `/eng-audit` |
 
-## Repository Layout
-
-```text
-principles-and-best-practices/
-├── install.sh
-├── LICENSE
-├── README.md
-├── rules/
-│   └── engineering-core.md
-├── scripts/
-│   └── eng-metrics
-├── templates/
-│   ├── project-profile.md
-│   └── presets/
-│       ├── backend-api.md
-│       ├── frontend-ui.md
-│       ├── cli-tool.md
-│       └── fullstack.md
-└── skills/
-    ├── eng-bootstrap/SKILL.md
-    ├── eng-refactor/SKILL.md
-    └── eng-audit/SKILL.md
-```
-
-## Requirements
-
-- `bash`, `git`
-- `python3` (used by `install.sh` to safely update `AGENTS.md` / `CLAUDE.md`, and by `eng-metrics`; standard library only)
-- `~/.local/bin` in `PATH` (where `install.sh` links `eng-metrics`)
-- Optional: [`graphify`](https://github.com/safishamsi/graphify) for coupling metrics (fan-in/fan-out, forbidden imports, legacy leakage)
-- Standard GNU/POSIX coreutils (`realpath`, `ln`, `grep`)
-- A coding agent that reads `CLAUDE.md`, `AGENTS.md`, or `SKILL.md`. `install.sh global` installs Layer 1 for Claude Code, Antigravity CLI, and Codex; Cursor receives only the Layer 3 skills.
-
 ## Installation
 
-### 1. Global setup (Layer 1 + Layer 3)
+### Requirements
+
+- Linux with `bash`, `git`, and GNU coreutils. On macOS, `uninstall` needs GNU `realpath`, because it uses `realpath -m`.
+- Python 3.8+, standard library only. `install.sh` uses it to edit `AGENTS.md` / `CLAUDE.md`, and `eng-metrics` runs on it.
+- `~/.local/bin` in `PATH`, where `eng-metrics` is linked.
+- Optional: [`lizard`](https://github.com/terryyin/lizard) for complexity hotspots (`uv tool install lizard`).
+- Optional: [`graphify`](https://github.com/Graphify-Labs/graphify) for fan-in/fan-out, forbidden imports, and legacy leakage.
+
+### 1. Global setup (Layers 1 and 3)
 
 ```bash
-git clone <your-repo-url> principles-and-best-practices
-cd principles-and-best-practices
-chmod +x install.sh
 ./install.sh global
 ```
 
-Claude Code imports `rules/engineering-core.md` through a symlink, so edits apply live. `~/.gemini/AGENTS.md` and `~/.codex/AGENTS.md` receive a copy between `principles-and-best-practices:layer1` markers: re-run `./install.sh global` after editing the rule.
+| Agent | Layer 1 rule | Layer 3 skills |
+|---|---|---|
+| Claude Code | `@` import in `~/.claude/CLAUDE.md` | `~/.claude/skills` |
+| Codex | Marked block in `~/.codex/AGENTS.md` | `~/.codex/skills` |
+| Antigravity CLI | Marked block in `~/.gemini/AGENTS.md` | Discovered from `~/.agents/skills` |
+| Cursor | Not installed | `~/.cursor/skills` |
+
+Agents whose directories do not exist are skipped. If a real directory already sits where a skill link goes, the installer warns and leaves it untouched.
+
+Claude Code reads the rule through a symlink, so edits apply live. Codex and Antigravity get a copy: re-run `./install.sh global` after editing the rule.
 
 ### 2. Initialize a project (Layer 2)
 
@@ -112,16 +123,16 @@ All presets default to `Maturity: standard`, `Legacy Quarantine: none`, and the 
 ./install.sh uninstall
 ```
 
-Removes only symlinks that point into this repo (rule, skills, `eng-metrics`) and the marked Layer 1 blocks.
+Removes the symlinks that point into this repo (rule, skills, `eng-metrics`), the `engineering-core.md` import in `~/.claude/CLAUDE.md`, and the marked Layer 1 blocks. Project profiles created with `init` stay in place.
 
-## Metrics & Quality Gates
+## Metrics and Quality Gates
 
 Three parts, one source of thresholds:
 
 | Part | Where | Measures | Verdict |
 |---|---|---|---|
-| **Quality Gates** | `### Quality Gates` in `<repo>/AGENTS.md` (Layer 2) | Nothing; declares the thresholds | — |
-| **`eng-metrics audit`** | `/eng-audit`, `/eng-refactor` baseline | Whole repo: hotspots (churn x lines), file length, fan-in/fan-out, forbidden imports, legacy leakage | Report only, exit 0 |
+| **Quality Gates** | `### Quality Gates` in `<repo>/AGENTS.md` (Layer 2) | Nothing; declares the thresholds | n/a |
+| **`eng-metrics audit`** | `/eng-audit`, `/eng-refactor` baseline | Whole repo: hotspots, file length, change coupling, single-owner files, fan-in/fan-out, forbidden imports, legacy leakage | Report only, exit 0 |
 | **`eng-metrics diff --mode <mode>`** | End of `feature` / `hotfix` / `refactor` work (Layer 1 rule) | Current change against the mode and the gates | Exit 1 on any `[FAIL]` |
 
 ```bash
@@ -131,7 +142,20 @@ eng-metrics diff --mode feature --base main             # branch + working tree 
 eng-metrics diff --mode refactor --scope src/billing/   # locked scope
 ```
 
-Measured with `git` and, when present, `graphify-out/graph.json` (resolved edges only; run `graphify update .` first). A gate missing from a declared profile is measured and reported without a verdict. A repo with no profile gets the `standard` preset gates (`400` max file length, `50 lines, 3 files` hotfix max diff) and an `[INFO]` line saying so.
+`audit` reports:
+
+| Section | Measures | Needs |
+|---|---|---|
+| Hotspots (commits x lines) | Commits in the window times code lines | `git` |
+| Hotspots (commits x complexity) | Commits times total cyclomatic complexity, with the worst function | `lizard` |
+| File length | Files over `Max file length` | `git` |
+| Change coupling | File pairs that share 3 or more commits; commits touching over 30 files are ignored | `git` |
+| Single owner | Files with 3 or more commits where one author email has at least 80% | `git`, 2+ authors |
+| Coupling, forbidden imports, legacy leakage | Dependencies between files | `graphify-out/graph.json` |
+
+A section whose optional tool is missing is skipped with an `[INFO]` line. Run `graphify update .` before measuring to refresh the graph.
+
+The profile is read from `AGENTS.md`, or from `CLAUDE.md` when `AGENTS.md` has none. If a profile leaves `Max file length` or `Hotfix max diff` undeclared, the preset value for its maturity applies; `poc` has no preset values. A repo with no profile gets the `standard` preset gates (`400` max file length, `50 lines, 3 files` hotfix max diff) and an `[INFO]` line saying so.
 
 | Check (`diff`) | `poc` | `standard` | `critical` |
 |---|---|---|---|
@@ -142,7 +166,9 @@ Measured with `git` and, when present, `graphify-out/graph.json` (resolved edges
 | Removed validation-like line (`raise`, `throw`, `validate`, `if x is None`, ...) | WARN | WARN | WARN |
 | Existing test lines removed in `refactor` | WARN | WARN | WARN |
 | Changed file over `Max file length` | WARN | WARN (`400`) | WARN (`300`) |
-| `Coverage` command | — | optional | required (WARN if missing) |
+| `Coverage` command | optional | optional | required (WARN if missing) |
+
+`poc` declares no size gates by default, so its two size checks run only if the profile sets them.
 
 The validation and test checks are regex heuristics: they flag lines for review and never fail the run. `eng-metrics` does not run the coverage command; it prints it.
 
@@ -156,32 +182,20 @@ The validation and test checks are regex heuristics: they flag lines for review 
 4. **Dry-run a profile** before committing it: `eng-metrics --profile /abs/path/draft.md audit`. Try several presets this way and keep the one whose findings are real.
 5. **Per change:** `eng-metrics diff --mode feature --base main` before opening a PR; agents run it automatically through the Layer 1 rule.
 
-## Scope Boundaries (Non-Goals)
+## Scope and Companion Skills
 
-This kit has no external skill dependencies. To avoid prompt overlap, it intentionally excludes concerns better handled by dedicated tools or optional companion skills:
+The kit works on its own. It leaves these concerns to dedicated tools, so that prompts do not overlap. The `eng-*` skills use some of them when installed.
 
-| Out-of-Scope Concern | Recommended Companion Type | Examples |
-|---|---|---|
-| Vulnerability scanning / pentesting | Dedicated security skill | `security-audit` |
-| Line-level PR & style review | Dedicated review skill | `thermo-nuclear-review`, `caveman-review` |
-| Prose / AI-slop cleanup | Linters or anti-slop skill | `antislop`, `antislop-code`, `stop-slop` |
-| Visual UI aesthetics | Frontend design skill | `design-taste-frontend`, `modern-web-guidance`, `impeccable` |
+| Concern | Examples |
+|---|---|
+| Vulnerability scanning and security review | `security-audit` |
+| Line-level PR review, or independent review for `critical` repos | Your agent's review command, a cross-model reviewer |
+| Prose and AI-slop cleanup | `antislop`, `stop-slop` |
+| Visual UI design | `frontend-design` |
+| Structured debugging in `hotfix` mode | `systematic-debugging` ([obra/superpowers](https://github.com/obra/superpowers)) |
+| Code graph for coupling and dependency mapping | [`graphify`](https://github.com/Graphify-Labs/graphify) |
 
-## Companion Skills by Mode (Optional)
-
-The kit works without these. Each fills a role the kit deliberately leaves out; pick one tool per role. The `eng-*` skills call them by name when installed and skip them otherwise. Skills marked `disable-model-invocation: true` (e.g. `thermos`) cannot be called by an agent; `eng-*` recommends them to the user instead.
-
-| Mode / Moment | Companion Role | Examples |
-|---|---|---|
-| `audit` | Code graph for coupling and dependency mapping | `graphify` (one graph tool per repo; a second one drifts out of sync) |
-| `audit` | Security review (excluded from `/eng-audit`) | `security-audit` |
-| `refactor` | Diff impact analysis to confirm locked scope | `graphify explain` on each file from `git diff --name-only` |
-| `critical` maturity, before merge | Independent or cross-model review | `thermos-agy` (agent-invocable from Bash), `/thermos` (manual only) |
-| `feature` / `hotfix` with UI | Browser-level verification | `webapp-testing` |
-| `hotfix` | Structured debugging procedure | `systematic-debugging` ([obra/superpowers](https://github.com/obra/superpowers)); install that skill alone, not the full framework |
-| Any mode | Commit messages that keep refactor and feature commits separate | `caveman-commit` |
-
-## Adding Other Skills
+### Adding other skills
 
 Layer 1 overrides any installed skill or plugin that contradicts it (`Skill authority` rule). Before installing a new skill, check:
 
@@ -191,6 +205,31 @@ Layer 1 overrides any installed skill or plugin that contradicts it (`Skill auth
 
 If any answer is yes, prefer manual invocation or skip the skill.
 
+## Repository Layout
+
+```text
+principles-and-best-practices/
+├── install.sh                  # global, init, uninstall
+├── rules/engineering-core.md   # Layer 1
+├── templates/                  # Layer 2
+│   ├── project-profile.md      # generic preset
+│   └── presets/                # backend-api, cli-tool, frontend-ui, fullstack
+├── skills/                     # Layer 3
+│   ├── eng-audit/
+│   ├── eng-bootstrap/
+│   └── eng-refactor/
+├── scripts/eng-metrics
+└── tests/
+```
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The tests build temporary git repositories and need only Python and `git`.
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)
